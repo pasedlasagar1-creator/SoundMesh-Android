@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -112,8 +113,14 @@ class MainActivity : AppCompatActivity() {
                 return assetLoader.shouldInterceptRequest(request.url)
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                injectMediaSessionShim(view)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                injectMediaSessionShim(view)
                 pageReady = true
                 deliverPendingDeepLink()
             }
@@ -188,6 +195,40 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://appassets.androidplatform.net/assets/index.html")
     }
 
+    private fun injectMediaSessionShim(view: WebView?) {
+        val js = """
+            (function() {
+                try {
+                    if (!('mediaSession' in navigator) || !navigator.mediaSession) {
+                        var dummy = {
+                            metadata: null,
+                            playbackState: 'none',
+                            setActionHandler: function() {},
+                            setPositionState: function() {}
+                        };
+                        try {
+                            Object.defineProperty(navigator, 'mediaSession', {
+                                value: dummy,
+                                configurable: true
+                            });
+                        } catch (e1) {
+                            try {
+                                Object.defineProperty(Navigator.prototype, 'mediaSession', {
+                                    value: dummy,
+                                    configurable: true
+                                });
+                            } catch (e2) {}
+                        }
+                    }
+                    if (typeof window.MediaMetadata === 'undefined') {
+                        window.MediaMetadata = function(init) { return init || {}; };
+                    }
+                } catch (e) {}
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -210,7 +251,7 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("window.SoundMeshBridge && window.SoundMeshBridge.joinFromLink($safeArg)", null)
     }
 
-        inner class AndroidBridge {
+    inner class AndroidBridge {
         @JavascriptInterface
         fun updateNotification(title: String?, subtitle: String?, isPlaying: Boolean, role: String?) {
             runOnUiThread {
