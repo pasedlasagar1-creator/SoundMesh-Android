@@ -26,7 +26,7 @@ import androidx.media.app.NotificationCompat.MediaStyle
 class SoundMeshMediaService : Service() {
 
     companion object {
-        const val CHANNEL_ID = "soundmesh_live_playback"
+        const val CHANNEL_ID = "soundmesh_live_playback_v2"
         const val NOTIF_ID = 1001
 
         const val ACTION_UPDATE = "com.soundmesh.ACTION_UPDATE"
@@ -63,11 +63,13 @@ class SoundMeshMediaService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "SoundMesh Live Audio",
-                NotificationManager.IMPORTANCE_LOW
+                "SoundMesh Playback",
+                NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
                 description = "Live wireless audio playback controls"
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             val nm = getSystemService(NotificationManager::class.java)
@@ -127,8 +129,8 @@ class SoundMeshMediaService : Service() {
                 return START_STICKY
             }
             ACTION_UPDATE -> {
-                currentTitle = intent.getStringExtra(EXTRA_TITLE) ?: "SoundMesh Live"
-                currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: "Live Audio"
+                currentTitle = intent.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: "SoundMesh Live"
+                currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE)?.takeIf { it.isNotBlank() } ?: "Live Audio"
                 isPlaying = intent.getBooleanExtra(EXTRA_PLAYING, false)
                 currentRole = intent.getStringExtra(EXTRA_ROLE) ?: "host"
             }
@@ -136,19 +138,25 @@ class SoundMeshMediaService : Service() {
 
         updateSessionMetadata()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIF_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIF_ID, notification)
-        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIF_ID, notification)
+        } catch (_: Exception) {}
 
         return START_STICKY
     }
+
+    private fun isHostRole(): Boolean = !currentRole.equals("guest", ignoreCase = true)
 
     private fun updateSessionMetadata() {
         val art = loadLauncherBitmap()
@@ -160,7 +168,7 @@ class SoundMeshMediaService : Service() {
         }
         mediaSession?.setMetadata(metaBuilder.build())
 
-        val actions = if (currentRole == "host") {
+        val actions = if (isHostRole()) {
             PlaybackStateCompat.ACTION_PLAY or
                 PlaybackStateCompat.ACTION_PAUSE or
                 PlaybackStateCompat.ACTION_PLAY_PAUSE or
@@ -208,9 +216,12 @@ class SoundMeshMediaService : Service() {
             .setContentTitle(currentTitle)
             .setContentText(currentSubtitle)
             .setContentIntent(contentPending)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
 
         if (largeIcon != null) {
             builder.setLargeIcon(largeIcon)
@@ -218,7 +229,7 @@ class SoundMeshMediaService : Service() {
 
         val style = MediaStyle().setMediaSession(mediaSession?.sessionToken)
 
-        if (currentRole == "host") {
+        if (isHostRole()) {
             builder.addAction(
                 android.R.drawable.ic_media_previous,
                 "Previous",
@@ -242,7 +253,9 @@ class SoundMeshMediaService : Service() {
     }
 
     private fun stopForegroundCompat() {
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {}
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -252,6 +265,7 @@ class SoundMeshMediaService : Service() {
     }
 
     override fun onDestroy() {
+        stopForegroundCompat()
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {}
