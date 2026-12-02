@@ -210,34 +210,38 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("window.SoundMeshBridge && window.SoundMeshBridge.joinFromLink($safeArg)", null)
     }
 
-    inner class AndroidBridge {
+        inner class AndroidBridge {
         @JavascriptInterface
-        fun updateNotification(title: String, subtitle: String, isPlaying: Boolean, role: String) {
-            val intent = Intent(this@MainActivity, SoundMeshMediaService::class.java).apply {
-                action = SoundMeshMediaService.ACTION_UPDATE
-                putExtra(SoundMeshMediaService.EXTRA_TITLE, title)
-                putExtra(SoundMeshMediaService.EXTRA_SUBTITLE, subtitle)
-                putExtra(SoundMeshMediaService.EXTRA_PLAYING, isPlaying)
-                putExtra(SoundMeshMediaService.EXTRA_ROLE, role)
+        fun updateNotification(title: String?, subtitle: String?, isPlaying: Boolean, role: String?) {
+            runOnUiThread {
+                try {
+                    val intent = Intent(this@MainActivity, SoundMeshMediaService::class.java).apply {
+                        action = SoundMeshMediaService.ACTION_UPDATE
+                        putExtra(SoundMeshMediaService.EXTRA_TITLE, title ?: "SoundMesh Live")
+                        putExtra(SoundMeshMediaService.EXTRA_SUBTITLE, subtitle ?: "Live Audio")
+                        putExtra(SoundMeshMediaService.EXTRA_PLAYING, isPlaying)
+                        putExtra(SoundMeshMediaService.EXTRA_ROLE, role ?: "host")
+                    }
+                    ContextCompat.startForegroundService(this@MainActivity, intent)
+                } catch (_: Exception) {}
             }
-            ContextCompat.startForegroundService(this@MainActivity, intent)
         }
 
         @JavascriptInterface
         fun clearNotification() {
-            val intent = Intent(this@MainActivity, SoundMeshMediaService::class.java).apply {
-                action = SoundMeshMediaService.ACTION_STOP
+            runOnUiThread {
+                try {
+                    stopService(Intent(this@MainActivity, SoundMeshMediaService::class.java))
+                } catch (_: Exception) {}
             }
-            startService(intent)
         }
     }
 
     override fun onDestroy() {
         SoundMeshMediaService.onMediaAction = null
-        val stopIntent = Intent(this, SoundMeshMediaService::class.java).apply {
-            action = SoundMeshMediaService.ACTION_STOP
-        }
-        startService(stopIntent)
+        try {
+            stopService(Intent(this, SoundMeshMediaService::class.java))
+        } catch (_: Exception) {}
         webView.destroy()
         super.onDestroy()
     }
