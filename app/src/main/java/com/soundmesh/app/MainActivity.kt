@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -42,15 +43,19 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        // Official Google Test IDs — Play Store release build mundhu nee Real Ad Unit IDs pettu
+        // Official Google Test IDs — Release build mundhu nee Real Ad Unit IDs pettu
         private const val BANNER_AD_UNIT_ID = "ca-app-pub-3940256099942544/6300978111"
         private const val INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/1033173712"
         private const val SONGS_PER_AD = 10
     }
 
     private lateinit var webView: WebView
+    private lateinit var bannerContainer: FrameLayout
     private var bannerAdView: AdView? = null
     private var interstitialAd: InterstitialAd? = null
+    private var isAdsInitialized = false
+    private var isIntroFinished = false
+    private var isBannerLoaded = false
     private var isLoadingInterstitial = false
     private var isShowingInterstitial = false
     private var isAppInForeground = true
@@ -118,7 +123,7 @@ class MainActivity : AppCompatActivity() {
 
         extractJoinCode(intent)
 
-        // Root layout: WebView paina + AdMob Banner kinda (zero UI overlap)
+        // Root layout: WebView paina + AdMob Banner kinda (Intro time lo hidden)
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#050507"))
@@ -136,8 +141,9 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val bannerContainer = FrameLayout(this).apply {
+        bannerContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#050507"))
+            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -151,7 +157,8 @@ class MainActivity : AppCompatActivity() {
         // Initialize AdMob SDK
         MobileAds.initialize(this) {
             runOnUiThread {
-                setupBannerAd(bannerContainer)
+                isAdsInitialized = true
+                maybeLoadBannerAd()
                 loadInterstitialAd()
             }
         }
@@ -189,8 +196,17 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectMediaSessionShim(view)
+                injectIntroWatcher(view)
                 pageReady = true
                 deliverPendingDeepLink()
+
+                // Safety fallback: intro detect avvakapoina 7 sec tarvata banner show avtundi
+                webView.postDelayed({
+                    if (!isIntroFinished) {
+                        isIntroFinished = true
+                        maybeLoadBannerAd()
+                    }
+                }, 7000L)
             }
         }
 
@@ -263,6 +279,13 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://appassets.androidplatform.net/assets/index.html")
     }
 
+    private fun maybeLoadBannerAd() {
+        if (!isAdsInitialized || !isIntroFinished || isBannerLoaded || isFinishing || isDestroyed) return
+        isBannerLoaded = true
+        bannerContainer.visibility = View.VISIBLE
+        setupBannerAd(bannerContainer)
+    }
+
     private fun setupBannerAd(container: FrameLayout) {
         val adView = AdView(this).apply {
             adUnitId = BANNER_AD_UNIT_ID
@@ -277,6 +300,79 @@ class MainActivity : AppCompatActivity() {
         container.removeAllViews()
         container.addView(adView, lp)
         adView.loadAd(AdRequest.Builder().build())
+    }
+
+    private fun injectIntroWatcher(view: WebView?) {
+        val js = """
+            (function() {
+                if (window.__smIntroWatched) return;
+                window.__smIntroWatched = true;
+                function notifyDone() {
+                    if (window.__smIntroDone) return;
+                    window.__smIntroDone = true;
+                    try {
+                        if (window.AndroidSoundMesh && typeof window.AndroidSoundMesh.onIntroFinished === 'function') {
+                            window.AndroidSoundMesh.onIntroFinished();
+                        }
+                    } catch (e) {}
+                }
+                function isVisible(el) {
+                    if (!el || !document.body.contains(el)) return false;
+                    var st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden') return false;
+                    if (parseFloat(st.opacity) < 0.1) return false;
+                    var r = el.getBoundingClientRect();
+                    return r.width > 50 && r.height > 50;
+                }
+                function findIntroEl() {
+                    var selectors = [
+                        '#intro', '#introOverlay', '#introScreen', '#splash', '#splashScreen', '#preloader',
+                        '[id*="intro" i]', '[class*="intro" i]', '[id*="splash" i]', '[class*="splash" i]'
+                    ];
+                    for (var i = 0; i < selectors.length; i++) {
+                        try {
+                            var list = document.querySelectorAll(selectors[i]);
+                            for (var j = 0; j < list.length; j++) {
+                                var el = list[j];
+                                if (isVisible(el)) {
+                                    var r = el.getBoundingClientRect();
+                                    if (r.width >= window.innerWidth * 0.7 && r.height >= window.innerHeight * 0.5) {
+                                        return el;
+                                    }
+                                }
+                            }
+                        } catch (e) {}
+                    }
+                    var all = document.body ? document.body.children : [];
+                    for (var k = 0; k < all.length; k++) {
+                        var c = all[k];
+                        if (isVisible(c)) {
+                            var cs = window.getComputedStyle(c);
+                            var z = parseInt(cs.zIndex, 10) || 0;
+                            var rect = c.getBoundingClientRect();
+                            if (cs.position === 'fixed' && z >= 50 && rect.width >= window.innerWidth * 0.85 && rect.height >= window.innerHeight * 0.85) {
+                                return c;
+                            }
+                        }
+                    }
+                    return null;
+                }
+                var introEl = findIntroEl();
+                if (!introEl) {
+                    setTimeout(notifyDone, 3200);
+                    return;
+                }
+                var checks = 0;
+                var timer = setInterval(function() {
+                    checks++;
+                    if (!isVisible(introEl) || checks > 45) {
+                        clearInterval(timer);
+                        notifyDone();
+                    }
+                }, 150);
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
     }
 
     private fun loadInterstitialAd() {
@@ -466,6 +562,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class AndroidBridge {
+        @JavascriptInterface
+        fun onIntroFinished() {
+            runOnUiThread {
+                if (!isIntroFinished) {
+                    isIntroFinished = true
+                    maybeLoadBannerAd()
+                }
+            }
+        }
+
         @JavascriptInterface
         fun updateNotification(title: String?, subtitle: String?, isPlaying: Boolean, role: String?) {
             runOnUiThread {
