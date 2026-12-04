@@ -6,9 +6,12 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -18,16 +21,46 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
+import com.google.android.gms.ads.AdError
+import com.google.android.gms.ads.AdRequest
+import com.google.android.gms.ads.AdSize
+import com.google.android.gms.ads.AdView
+import com.google.android.gms.ads.FullScreenContentCallback
+import com.google.android.gms.ads.LoadAdError
+import com.google.android.gms.ads.MobileAds
+import com.google.android.gms.ads.interstitial.InterstitialAd
+import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        // Official Google Test IDs — Play Store release build mundhu nee Real Ad Unit IDs pettu
+        private const val BANNER_AD_UNIT_ID = "ca-app-pub-3940256099942544/6300978111"
+        private const val INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/1033173712"
+        private const val SONGS_PER_AD = 10
+    }
+
     private lateinit var webView: WebView
+    private var bannerAdView: AdView? = null
+    private var interstitialAd: InterstitialAd? = null
+    private var isLoadingInterstitial = false
+    private var isShowingInterstitial = false
+    private var isAppInForeground = true
+
+    private var sessionEntryAdShown = false
+    private var lastSessionRole = ""
+    private var lastTrackedSongTitle = ""
+    private var songsPlayedCount = 0
+    private var lastAdShownTimeMs = 0L
+
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
     private var pendingDeepLinkCode: String? = null
@@ -85,8 +118,43 @@ class MainActivity : AppCompatActivity() {
 
         extractJoinCode(intent)
 
-        webView = WebView(this)
-        setContentView(webView)
+        // Root layout: WebView paina + AdMob Banner kinda (zero UI overlap)
+        val rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#050507"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        val bannerContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#050507"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        rootLayout.addView(webView)
+        rootLayout.addView(bannerContainer)
+        setContentView(rootLayout)
+
+        // Initialize AdMob SDK
+        MobileAds.initialize(this) {
+            runOnUiThread {
+                setupBannerAd(bannerContainer)
+                loadInterstitialAd()
+            }
+        }
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
@@ -195,6 +263,140 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://appassets.androidplatform.net/assets/index.html")
     }
 
+    private fun setupBannerAd(container: FrameLayout) {
+        val adView = AdView(this).apply {
+            adUnitId = BANNER_AD_UNIT_ID
+            setAdSize(AdSize.BANNER)
+        }
+        bannerAdView = adView
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_HORIZONTAL
+        )
+        container.removeAllViews()
+        container.addView(adView, lp)
+        adView.loadAd(AdRequest.Builder().build())
+    }
+
+    private fun loadInterstitialAd() {
+        if (isLoadingInterstitial || interstitialAd != null) return
+        isLoadingInterstitial = true
+        InterstitialAd.load(
+            this,
+            INTERSTITIAL_AD_UNIT_ID,
+            AdRequest.Builder().build(),
+            object : InterstitialAdLoadCallback() {
+                override fun onAdLoaded(ad: InterstitialAd) {
+                    isLoadingInterstitial = false
+                    interstitialAd = ad
+                }
+
+                override fun onAdFailedToLoad(error: LoadAdError) {
+                    isLoadingInterstitial = false
+                    interstitialAd = null
+                }
+            }
+        )
+    }
+
+    private fun showInterstitialIfReady(forceIgnoreCooldown: Boolean = false) {
+        if (!isAppInForeground || isFinishing || isDestroyed || isShowingInterstitial) return
+        val now = System.currentTimeMillis()
+        if (!forceIgnoreCooldown && now - lastAdShownTimeMs < 15_000L) return
+
+        val ad = interstitialAd
+        if (ad == null) {
+            loadInterstitialAd()
+            return
+        }
+
+        isShowingInterstitial = true
+        interstitialAd = null
+
+        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+            override fun onAdShowedFullScreenContent() {
+                lastAdShownTimeMs = System.currentTimeMillis()
+                setWebAudioMuted(true)
+            }
+
+            override fun onAdDismissedFullScreenContent() {
+                isShowingInterstitial = false
+                setWebAudioMuted(false)
+                loadInterstitialAd()
+            }
+
+            override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                isShowingInterstitial = false
+                setWebAudioMuted(false)
+                loadInterstitialAd()
+            }
+        }
+
+        ad.show(this)
+    }
+
+    private fun setWebAudioMuted(muted: Boolean) {
+        val js = if (muted) {
+            """
+            (function() {
+                try {
+                    document.querySelectorAll('audio, video').forEach(function(el) {
+                        if (el.dataset.smAdMuted !== '1') {
+                            el.dataset.smPrevMuted = el.muted ? '1' : '0';
+                            el.dataset.smAdMuted = '1';
+                            el.muted = true;
+                        }
+                    });
+                } catch (e) {}
+            })();
+            """.trimIndent()
+        } else {
+            """
+            (function() {
+                try {
+                    document.querySelectorAll('audio, video').forEach(function(el) {
+                        if (el.dataset.smAdMuted === '1') {
+                            el.muted = (el.dataset.smPrevMuted === '1');
+                            delete el.dataset.smAdMuted;
+                            delete el.dataset.smPrevMuted;
+                        }
+                    });
+                } catch (e) {}
+            })();
+            """.trimIndent()
+        }
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun trackSessionAndSongsForAds(title: String?, isPlaying: Boolean, role: String?) {
+        val cleanRole = role?.trim()?.lowercase() ?: ""
+
+        // Role start/change ayinappudu (Host or Speaker) session entry ad 1 time
+        if (cleanRole.isNotEmpty() && cleanRole != lastSessionRole) {
+            lastSessionRole = cleanRole
+            if (!sessionEntryAdShown) {
+                sessionEntryAdShown = true
+                showInterstitialIfReady(forceIgnoreCooldown = true)
+            }
+        }
+
+        // Prathi kotha song play ayinappudu count chesi every 10 songs ki ad
+        val cleanTitle = title?.trim() ?: ""
+        val isGenericTitle = cleanTitle.isEmpty() ||
+            cleanTitle.equals("SoundMesh", ignoreCase = true) ||
+            cleanTitle.equals("SoundMesh Live", ignoreCase = true) ||
+            cleanTitle.equals("Waiting for host...", ignoreCase = true)
+
+        if (isPlaying && !isGenericTitle && cleanTitle != lastTrackedSongTitle) {
+            lastTrackedSongTitle = cleanTitle
+            songsPlayedCount++
+            if (songsPlayedCount % SONGS_PER_AD == 0) {
+                showInterstitialIfReady()
+            }
+        }
+    }
+
     private fun injectMediaSessionShim(view: WebView?) {
         val js = """
             (function() {
@@ -227,6 +429,18 @@ class MainActivity : AppCompatActivity() {
             })();
         """.trimIndent()
         view?.evaluateJavascript(js, null)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isAppInForeground = true
+        bannerAdView?.resume()
+    }
+
+    override fun onPause() {
+        isAppInForeground = false
+        bannerAdView?.pause()
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -264,6 +478,7 @@ class MainActivity : AppCompatActivity() {
                         putExtra(SoundMeshMediaService.EXTRA_ROLE, role ?: "host")
                     }
                     ContextCompat.startForegroundService(this@MainActivity, intent)
+                    trackSessionAndSongsForAds(title, isPlaying, role)
                 } catch (_: Exception) {}
             }
         }
@@ -273,13 +488,40 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 try {
                     stopService(Intent(this@MainActivity, SoundMeshMediaService::class.java))
+                    sessionEntryAdShown = false
+                    lastSessionRole = ""
+                    lastTrackedSongTitle = ""
+                    songsPlayedCount = 0
                 } catch (_: Exception) {}
+            }
+        }
+
+        @JavascriptInterface
+        fun showHostAd() {
+            runOnUiThread {
+                if (!sessionEntryAdShown) {
+                    sessionEntryAdShown = true
+                    lastSessionRole = "host"
+                    showInterstitialIfReady(forceIgnoreCooldown = true)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun showJoinAd() {
+            runOnUiThread {
+                if (!sessionEntryAdShown) {
+                    sessionEntryAdShown = true
+                    lastSessionRole = "guest"
+                    showInterstitialIfReady(forceIgnoreCooldown = true)
+                }
             }
         }
     }
 
     override fun onDestroy() {
         SoundMeshMediaService.onMediaAction = null
+        bannerAdView?.destroy()
         try {
             stopService(Intent(this, SoundMeshMediaService::class.java))
         } catch (_: Exception) {}
